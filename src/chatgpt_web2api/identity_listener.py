@@ -44,6 +44,9 @@ logger = logging.getLogger(__name__)
 # verified no truncation up to 2MB with this value.
 _MAX_POST_DATA_SIZE = 4 * 1024 * 1024
 
+# Bound per-request response capture memory for streaming SSE responses.
+_MAX_RESPONSE_CAPTURE_BYTES = 32 * 1024 * 1024
+
 # The send endpoint. Note the /f/ prefix (fetch/stream).
 _SEND_ENDPOINT_SUFFIX = "/backend-api/f/conversation"
 
@@ -99,6 +102,13 @@ class CaptureScope:
         # state so body retrieval can be attempted after prompt validation.
         self.failed_request_ids: set[str] = set()
         self.body_fetch_started: set[str] = set()
+        # Response bytes are captured while the request is still active via
+        # Network.streamResourceContent / Network.dataReceived. Keep buffers
+        # per candidate until its POST body is matched to this send.
+        self.response_stream_requested: set[str] = set()
+        self.response_stream_started: set[str] = set()
+        self.response_stream_buffers: dict[str, bytearray] = {}
+        self.response_stream_errors: dict[str, str] = {}
         self.request_id: str | None = None
         self.response_text: str | None = None
         self.response_error: str | None = None
@@ -246,6 +256,7 @@ class IdentityListener:
         # Register request and response handlers on the driver's dispatch table.
         d._cdp_event_handlers["Network.requestWillBeSent"] = self._on_request_will_be_sent
         d._cdp_event_handlers["Network.responseReceived"] = self._on_response_received
+        d._cdp_event_handlers["Network.dataReceived"] = self._on_data_received
         d._cdp_event_handlers["Network.loadingFinished"] = self._on_loading_finished
         d._cdp_event_handlers["Network.loadingFailed"] = self._on_loading_failed
         # Enable the Network domain with POST-body capture.
@@ -267,6 +278,7 @@ class IdentityListener:
         d = self._driver
         d._cdp_event_handlers.pop("Network.requestWillBeSent", None)
         d._cdp_event_handlers.pop("Network.responseReceived", None)
+        d._cdp_event_handlers.pop("Network.dataReceived", None)
         d._cdp_event_handlers.pop("Network.loadingFinished", None)
         d._cdp_event_handlers.pop("Network.loadingFailed", None)
         self._ready = False
@@ -473,13 +485,18 @@ class IdentityListener:
                 candidate_count=1,
                 request_id=request_id,
             ))
-            if request_id and (
-                request_id in scope.finished_request_ids
-                or request_id in scope.failed_request_ids
-            ):
-                # loadingFailed may be emitted before POST validation finishes.
-                # Retry body retrieval once the exact prompt/UUID is validated.
-                self._schedule_response_body_capture(scope, request_id)
+            if request_id:
+                self._try_finalize_response_stream(scope, request_id)
+                if (
+                    request_id in scope.finished_request_ids
+                    or request_id in scope.failed_request_ids
+                ) and (
+                    request_id not in scope.response_stream_requested
+                    or request_id in scope.response_stream_errors
+                ):
+                    # If in-flight streaming was unavailable, retain the
+                    # bounded post-completion body retrieval as a fallback.
+                    self._schedule_response_body_capture(scope, request_id)
             logger.info(
                 "identity_capture_success: uuid=%s seq=%d",
                 uuid, scope.send_sequence_id,
@@ -502,9 +519,148 @@ class IdentityListener:
             "mime_type": response.get("mimeType"),
             "url": response.get("url"),
         }
+        mime_type = str(response.get("mimeType") or "").lower()
+        status = response.get("status")
+        if "text/event-stream" in mime_type and (
+            status is None or 200 <= int(status) < 300
+        ):
+            # Start capturing while response bytes are arriving. getResponseBody
+            # can be empty after ChatGPT aborts a consumed streaming fetch.
+            self._schedule_response_stream_capture(scope, request_id)
+
+    def _on_data_received(self, msg: dict) -> None:
+        """Collect CDP-streamed response bytes without blocking the reader."""
+        scope = self._active_scope
+        if scope is None or scope._closed:
+            return
+        params = msg.get("params") or {}
+        request_id = params.get("requestId")
+        if not request_id or request_id not in scope.response_stream_requested:
+            return
+        encoded = params.get("data")
+        if not isinstance(encoded, str) or not encoded:
+            return
+        try:
+            chunk = base64.b64decode(encoded)
+        except (ValueError, TypeError) as exc:
+            scope.response_stream_errors[request_id] = f"invalid dataReceived payload: {exc}"
+            logger.warning(
+                "identity_stream_chunk_decode_failed: request_id=%s error=%s",
+                request_id, exc,
+            )
+            return
+        self._append_response_stream_bytes(scope, request_id, chunk)
+        if scope.request_id == request_id:
+            self._try_finalize_response_stream(scope, request_id)
+
+    def _schedule_response_stream_capture(
+        self, scope: CaptureScope, request_id: str
+    ) -> None:
+        """Enable CDP streaming once for a candidate text/event-stream response."""
+        if request_id in scope.response_stream_requested:
+            return
+        scope.response_stream_requested.add(request_id)
+        scope.response_stream_buffers.setdefault(request_id, bytearray())
+        loop = asyncio.get_event_loop()
+        loop.create_task(self._start_response_stream_capture(scope, request_id))
+
+    async def _start_response_stream_capture(
+        self, scope: CaptureScope, request_id: str
+    ) -> None:
+        """Enable streaming and append bytes buffered before it was enabled."""
+        try:
+            response = await self._driver._cdp(
+                "Network.streamResourceContent",
+                {"requestId": request_id},
+                timeout=10,
+            )
+            result = response.get("result") or {}
+            buffered = result.get("bufferedData") or ""
+            if buffered:
+                if not isinstance(buffered, str):
+                    raise TypeError("bufferedData was not a base64 string")
+                self._append_response_stream_bytes(
+                    scope, request_id, base64.b64decode(buffered)
+                )
+            scope.response_stream_started.add(request_id)
+            byte_count = len(scope.response_stream_buffers.get(request_id, b""))
+            logger.info(
+                "identity_stream_capture_started: request_id=%s buffered_bytes=%d",
+                request_id, byte_count,
+            )
+            if scope.request_id == request_id:
+                self._try_finalize_response_stream(scope, request_id)
+            # The request may have ended while the stream-enabling command was
+            # in flight. Use the legacy retrieval only if streamed bytes did
+            # not produce a complete answer.
+            if (
+                scope.request_id == request_id
+                and scope.response_text is None
+                and (
+                    request_id in scope.finished_request_ids
+                    or request_id in scope.failed_request_ids
+                )
+            ):
+                self._schedule_response_body_capture(scope, request_id)
+        except Exception as exc:
+            scope.response_stream_errors[request_id] = str(exc)[:300]
+            logger.warning(
+                "identity_stream_capture_enable_failed: request_id=%s error=%s",
+                request_id, scope.response_stream_errors[request_id],
+            )
+            if (
+                scope.request_id == request_id
+                and (
+                    request_id in scope.finished_request_ids
+                    or request_id in scope.failed_request_ids
+                )
+            ):
+                self._schedule_response_body_capture(scope, request_id)
+
+    def _append_response_stream_bytes(
+        self, scope: CaptureScope, request_id: str, chunk: bytes
+    ) -> None:
+        """Append one streamed chunk, enforcing a per-response memory bound."""
+        if not chunk or request_id in scope.response_stream_errors:
+            return
+        buffer = scope.response_stream_buffers.setdefault(request_id, bytearray())
+        if len(buffer) + len(chunk) > _MAX_RESPONSE_CAPTURE_BYTES:
+            scope.response_stream_errors[request_id] = (
+                f"response exceeded {_MAX_RESPONSE_CAPTURE_BYTES} byte capture limit"
+            )
+            buffer.clear()
+            logger.warning(
+                "identity_stream_capture_limit_exceeded: request_id=%s limit_bytes=%d",
+                request_id, _MAX_RESPONSE_CAPTURE_BYTES,
+            )
+            return
+        buffer.extend(chunk)
+
+    def _try_finalize_response_stream(
+        self, scope: CaptureScope, request_id: str
+    ) -> bool:
+        """Parse a streamed SSE body only after its terminal [DONE] record."""
+        if scope.request_id != request_id or scope.response_text is not None:
+            return scope.response_text is not None and scope.request_id == request_id
+        buffer = scope.response_stream_buffers.get(request_id)
+        if not buffer or b"[DONE]" not in buffer[-64:]:
+            return False
+        body = bytes(buffer).decode("utf-8", errors="replace")
+        if not any(line.strip() == "data: [DONE]" for line in body.splitlines()):
+            return False
+        answer = extract_assistant_text_from_sse(body)
+        if not answer:
+            return False
+        scope.response_text = answer
+        logger.info(
+            "identity_stream_capture_success: request_id=%s source=Network.streamResourceContent "
+            "body_chars=%d answer_chars=%d",
+            request_id, len(body), len(answer),
+        )
+        return True
 
     def _on_loading_finished(self, msg: dict) -> None:
-        """Fetch a completed send response body outside the CDP reader loop."""
+        """Finish the captured stream or fall back to post-completion retrieval."""
         scope = self._active_scope
         if scope is None or scope._closed:
             return
@@ -514,7 +670,13 @@ class IdentityListener:
             return
         scope.finished_request_ids.add(request_id)
         if scope.request_id == request_id:
-            self._schedule_response_body_capture(scope, request_id)
+            if self._try_finalize_response_stream(scope, request_id):
+                return
+            if (
+                request_id not in scope.response_stream_requested
+                or request_id in scope.response_stream_errors
+            ):
+                self._schedule_response_body_capture(scope, request_id)
 
     def _on_loading_failed(self, msg: dict) -> None:
         """Record a failed request and opportunistically recover a completed body.
@@ -547,7 +709,13 @@ class IdentityListener:
                 params.get("canceled"),
                 params.get("blockedReason"),
             )
-            self._schedule_response_body_capture(scope, request_id)
+            if self._try_finalize_response_stream(scope, request_id):
+                return
+            if (
+                request_id not in scope.response_stream_requested
+                or request_id in scope.response_stream_errors
+            ):
+                self._schedule_response_body_capture(scope, request_id)
 
     def _schedule_response_body_capture(
         self, scope: CaptureScope, request_id: str
