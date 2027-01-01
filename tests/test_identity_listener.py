@@ -7,6 +7,7 @@ Network events — no real CDP/Chrome required.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 from unittest.mock import AsyncMock, MagicMock
 
@@ -106,8 +107,14 @@ async def test_exact_send_response_body_is_captured_from_cdp():
     body = _sample_sse_body()
 
     async def fake_cdp(method, params=None, timeout=15):
+        if method == "Network.streamResourceContent":
+            return {
+                "result": {
+                    "bufferedData": base64.b64encode(body.encode()).decode()
+                }
+            }
         if method == "Network.getResponseBody":
-            return {"result": {"body": body, "base64Encoded": False}}
+            return {"result": {"body": "", "base64Encoded": False}}
         return {"result": {}}
 
     driver._cdp = AsyncMock(side_effect=fake_cdp)
@@ -151,7 +158,7 @@ async def test_exact_send_response_body_is_captured_from_cdp():
         assert scope.response_text == "ChatGPT-Web2API connection successful."
         assert scope.response_error is None
         assert any(
-            call.args[0] == "Network.getResponseBody"
+            call.args[0] == "Network.streamResourceContent"
             for call in driver._cdp.await_args_list
         )
     finally:
@@ -165,8 +172,14 @@ async def test_exact_send_response_body_is_recovered_after_loading_failed_abort(
     body = _sample_sse_body()
 
     async def fake_cdp(method, params=None, timeout=15):
+        if method == "Network.streamResourceContent":
+            return {
+                "result": {
+                    "bufferedData": base64.b64encode(body.encode()).decode()
+                }
+            }
         if method == "Network.getResponseBody":
-            return {"result": {"body": body, "base64Encoded": False}}
+            return {"result": {"body": "", "base64Encoded": False}}
         return {"result": {}}
 
     driver._cdp = AsyncMock(side_effect=fake_cdp)
@@ -214,11 +227,11 @@ async def test_exact_send_response_body_is_recovered_after_loading_failed_abort(
         assert scope.request_id == "w2a-aborted-request"
         assert scope.response_text == "ChatGPT-Web2API connection successful."
         assert scope.response_error is None
-        body_calls = [
+        stream_calls = [
             call for call in driver._cdp.await_args_list
-            if call.args[0] == "Network.getResponseBody"
+            if call.args[0] == "Network.streamResourceContent"
         ]
-        assert len(body_calls) == 1
+        assert len(stream_calls) == 1
     finally:
         scope.close()
 
@@ -230,8 +243,14 @@ async def test_loading_failed_before_prompt_validation_is_recovered_after_valida
     body = _sample_sse_body()
 
     async def fake_cdp(method, params=None, timeout=15):
+        if method == "Network.streamResourceContent":
+            return {
+                "result": {
+                    "bufferedData": base64.b64encode(body.encode()).decode()
+                }
+            }
         if method == "Network.getResponseBody":
-            return {"result": {"body": body, "base64Encoded": False}}
+            return {"result": {"body": "", "base64Encoded": False}}
         return {"result": {}}
 
     driver._cdp = AsyncMock(side_effect=fake_cdp)
@@ -284,12 +303,86 @@ async def test_loading_failed_before_prompt_validation_is_recovered_after_valida
 
 
 @pytest.mark.asyncio
+async def test_exact_send_response_is_assembled_from_incremental_data_received_chunks():
+    """Buffered and subsequent Network.dataReceived bytes form one complete SSE body."""
+    driver = _make_driver()
+    body = _sample_sse_body().encode("utf-8")
+    split_at = len(body) // 2
+    buffered = body[:split_at]
+    streamed = body[split_at:]
+
+    async def fake_cdp(method, params=None, timeout=15):
+        if method == "Network.streamResourceContent":
+            return {
+                "result": {
+                    "bufferedData": base64.b64encode(buffered).decode()
+                }
+            }
+        return {"result": {}}
+
+    driver._cdp = AsyncMock(side_effect=fake_cdp)
+    listener = IdentityListener(driver)
+    await listener.attach()
+    text = "Reply with exactly: ChatGPT-Web2API connection successful."
+    scope = listener.arm_capture_scope(
+        expected_text_hash=hash_sent_text(text),
+        conversation_id=None,
+        target_id="owned-tab",
+    )
+    try:
+        request_id = "w2a-incremental-stream"
+        listener._on_request_will_be_sent(_make_send_event(
+            text=text, conversation_id=None, request_id=request_id
+        ))
+        listener._on_response_received({
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": request_id,
+                "response": {
+                    "status": 200,
+                    "mimeType": "text/event-stream",
+                    "url": "https://chatgpt.com/backend-api/f/conversation",
+                },
+            },
+        })
+        captured_uuid = await listener.wait_for_captured_uuid(timeout=1.0)
+        assert captured_uuid == "11111111-1111-4111-8111-111111111111"
+
+        for _ in range(20):
+            if request_id in scope.response_stream_started:
+                break
+            await asyncio.sleep(0.01)
+        assert request_id in scope.response_stream_started
+        assert scope.response_text is None  # no [DONE] in the buffered half
+
+        listener._on_data_received({
+            "method": "Network.dataReceived",
+            "params": {
+                "requestId": request_id,
+                "data": base64.b64encode(streamed).decode(),
+                "dataLength": len(streamed),
+                "encodedDataLength": len(streamed),
+            },
+        })
+
+        assert scope.response_text == "ChatGPT-Web2API connection successful."
+        assert scope.response_error is None
+        assert not any(
+            call.args[0] == "Network.getResponseBody"
+            for call in driver._cdp.await_args_list
+        )
+    finally:
+        scope.close()
+
+
+@pytest.mark.asyncio
 async def test_attach_registers_handler_and_enables_network():
     driver = _make_driver()
     listener = IdentityListener(driver)
     await listener.attach()
     assert "Network.requestWillBeSent" in driver._cdp_event_handlers
     assert "Network.responseReceived" in driver._cdp_event_handlers
+    assert "Network.dataReceived" in driver._cdp_event_handlers
     assert "Network.loadingFinished" in driver._cdp_event_handlers
     assert "Network.loadingFailed" in driver._cdp_event_handlers
     assert driver._cdp.call_count == 1
