@@ -65,6 +65,7 @@ import asyncio
 import json
 import logging
 import time
+from urllib.parse import unquote
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -291,6 +292,7 @@ class CompletionDetector:
         turn_anchor,
         budgets: DetectorBudgets | None = None,
         model: str | None = None,
+        response_capture=None,
     ) -> AsyncIterator[StreamChunk]:
         """Run Phase-1 (DOM appear or anchored recovery) + Phase-2 (stream).
         Yield delta chunks for the submitted turn.
@@ -304,6 +306,9 @@ class CompletionDetector:
 
         A2: ``turn_anchor`` is required. The backend ``end_turn`` completion
         signal is turn-correlated via ``_fetch_end_turn_for_turn`` (tri-state).
+        response_capture is the per-send IdentityListener scope; its
+        completed SSE response is an exact-request fallback for ephemeral
+        local-chatgpt routes that have no retrievable conversation mapping.
         The DOM
         ``has_action`` fallback gate is unchanged — ``backend_fetch_failed`` is
         set ONLY on ``fetch_failed`` (true transport failure), NOT on
@@ -367,6 +372,10 @@ class CompletionDetector:
         # conversation visited before the user started a new chat.
         appear_conv_id = getattr(turn_anchor, "conversation_id_at_capture", None) or ""
         target_id = getattr(d, "_target_id", None)
+        is_local_chat_route = bool(
+            appear_conv_id and unquote(appear_conv_id).startswith("local-chatgpt:")
+        )
+        local_route_logged = False
         anchor_mode = getattr(turn_anchor, "mode", "unknown")
         captured_user_id = bool(getattr(turn_anchor, "captured_user_message_id", None))
         last_appear_conv_probe = time.monotonic() - 1.0
@@ -420,6 +429,23 @@ class CompletionDetector:
             if current_count > initial_count:
                 break
 
+            # The send endpoint SSE response is correlated by the exact
+            # request whose user-message UUID and prompt hash were validated
+            # by IdentityListener. This is safe for ephemeral routes where
+            # no persistent conversation mapping can be retrieved.
+            response_text = getattr(response_capture, "response_text", None)
+            if isinstance(response_text, str) and response_text.strip():
+                self.last_dom_text = response_text
+                logger.info(
+                    "Phase-1 recovered completed response from captured "
+                    "conversation SSE: target_id=%s request_id=%s answer_chars=%d",
+                    target_id,
+                    getattr(response_capture, "request_id", None),
+                    len(response_text),
+                )
+                yield StreamChunk(delta=response_text)
+                return
+
             # Recovery path for DOM selector drift. Resolve the active
             # conversation from this turn's captured id or the live /c/{id} URL,
             # then ask the backend for the terminal TEXT belonging to this
@@ -472,7 +498,23 @@ class CompletionDetector:
                     captured_user_id,
                 )
 
-            if appear_conv_id and now - last_appear_backend_check >= 3.0:
+            if is_local_chat_route and not local_route_logged:
+                local_route_logged = True
+                logger.info(
+                    "Phase-1 detected ephemeral local-chatgpt route; "
+                    "skipping persistent conversation lookup and waiting "
+                    "for the captured send response: target_id=%s route_id=%s "
+                    "request_id=%s",
+                    target_id,
+                    unquote(appear_conv_id),
+                    getattr(response_capture, "request_id", None),
+                )
+
+            if (
+                appear_conv_id
+                and not is_local_chat_route
+                and now - last_appear_backend_check >= 3.0
+            ):
                 last_appear_backend_check = now
                 try:
                     text_result = await d._fetch_text_for_turn(
@@ -559,6 +601,14 @@ class CompletionDetector:
                     last_backend_status,
                     last_backend_diagnostic,
                 )
+                if response_capture is not None:
+                    logger.error(
+                        "Phase-1 stream fallback state: request_id=%s "
+                        "response_text_ready=%s response_error=%s",
+                        getattr(response_capture, "request_id", None),
+                        bool(getattr(response_capture, "response_text", None)),
+                        getattr(response_capture, "response_error", None),
+                    )
                 raise GenerationStuckError("phase_1_appear", elapsed)
             await asyncio.sleep(0.5)
         else:
