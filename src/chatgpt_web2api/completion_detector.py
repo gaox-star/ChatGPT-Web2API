@@ -6,8 +6,9 @@ detection surface that was previously inlined in ``CDPDriver.send_and_stream``:
   - stall window constant (``PHASE_STALL_SECONDS``)
   - rate-limit pop-up phrase matchers (``_RATE_LIMIT_PHRASES``,
     ``is_rate_limited_text``)
-  - Phase-1 appear loop: wait for a new assistant node, fail fast on a
-    rate-limit pop-up, raise ``GenerationStuckError`` on a true stall
+  - Phase-1 appear loop: wait for a new assistant node, with a turn-anchored
+    backend text recovery path when the DOM selector drifts; fail fast on a
+    rate-limit pop-up and raise ``GenerationStuckError`` on a true stall
   - Phase-2 stream loop: poll the DOM for streamed text, yield deltas as
     ``StreamChunk``s, detect completion via the backend ``end_turn`` primary
     signal with the per-turn action button as a DOM fallback, raise
@@ -87,8 +88,9 @@ logger = logging.getLogger(__name__)
 # is_thinking reset covers the labeled phase, but there is an unlabeled gap
 # between thinking-end and answer-start that also needs this headroom.
 #
-# P1 (2026-07-08): this constant is now the FALLBACK for phase_1_appear
-# (unchanged behavior) and the default-class phase-2 budgets when no
+# P1 (2026-07-08): this constant remains the stall fallback for
+# phase_1_appear (now with anchored-backend recovery when the DOM selector
+# drifts) and the default-class phase-2 budgets when no
 # DetectorBudgets is resolved. Phase-2 detection has been refactored into a
 # model-aware two-state machine (awaiting_first_content →
 # streaming_after_first_content) with budgets from DetectorBudgets. See
@@ -290,7 +292,8 @@ class CompletionDetector:
         budgets: DetectorBudgets | None = None,
         model: str | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        """Run Phase-1 (appear) + Phase-2 (stream) and yield delta chunks.
+        """Run Phase-1 (DOM appear or anchored recovery) + Phase-2 (stream).
+        Yield delta chunks for the submitted turn.
 
         Yields ``StreamChunk(delta=...)`` as new streamed text arrives. Does
         NOT emit a terminal ``finish_reason`` chunk — that is the driver
