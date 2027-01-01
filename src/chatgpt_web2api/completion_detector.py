@@ -355,6 +355,13 @@ class CompletionDetector:
         deadline = time.monotonic() + timeout
         last_node_count = initial_count
         last_progress = time.monotonic()
+        # The DOM role selector can drift independently of the conversation
+        # backend. Keep an anchored backend path available during Phase 1 so a
+        # completed response is not blocked by a missing assistant DOM node.
+        appear_conv_id = d._current_conv_id or ""
+        last_appear_conv_probe = time.monotonic() - 1.0
+        last_appear_backend_check = time.monotonic() - 3.0
+        backend_turn_observed = False
         while time.monotonic() < deadline:
             # First check for ChatGPT's rate-limit pop-up — if present, fail
             # fast with a clear error instead of waiting out the whole timeout.
@@ -389,6 +396,66 @@ class CompletionDetector:
                 last_progress = time.monotonic()
             if current_count > initial_count:
                 break
+
+            # Recovery path for DOM selector drift. Resolve the active
+            # conversation from the driver's current id or live /c/{id} URL,
+            # then ask the backend for the terminal TEXT belonging to this
+            # exact turn anchor. select_text_for_turn only returns "matched"
+            # for a correlated user node and a non-empty assistant node with
+            # end_turn=true; ambiguous/stale/not-ready results never complete.
+            now = time.monotonic()
+            if not appear_conv_id and now - last_appear_conv_probe >= 1.0:
+                last_appear_conv_probe = now
+                try:
+                    appear_conv_id = await d._get_live_conversation_id_best_effort()
+                except AuthExpiredError:
+                    raise
+                except Exception as e:
+                    logger.debug("Phase-1 conversation-id probe failed: %s", e)
+
+            if appear_conv_id and now - last_appear_backend_check >= 3.0:
+                last_appear_backend_check = now
+                try:
+                    text_result = await d._fetch_text_for_turn(
+                        appear_conv_id, turn_anchor
+                    )
+                except AuthExpiredError:
+                    raise
+                except Exception as e:
+                    logger.debug("Phase-1 anchored text check failed: %s", e)
+                else:
+                    result_text = getattr(text_result, "text", None)
+                    if (
+                        getattr(text_result, "status", None) == "matched"
+                        and isinstance(result_text, str)
+                        and result_text
+                    ):
+                        self.last_dom_text = result_text
+                        logger.info(
+                            "Phase-1 recovered completed response through "
+                            "anchored backend for %s (assistant DOM node not observed)",
+                            appear_conv_id,
+                        )
+                        yield StreamChunk(delta=result_text)
+                        return
+
+                    # A correlated assistant node that exists but has not yet
+                    # reached end_turn is genuine progress. Grant one stall
+                    # reset, not a reset on every poll, so a stuck turn remains
+                    # bounded by the normal stall/deadline guards.
+                    diagnostic = getattr(text_result, "diagnostic", None) or {}
+                    reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else None
+                    if (
+                        not backend_turn_observed
+                        and reason in ("text_not_end_turn", "descendants_exist_but_no_text")
+                    ):
+                        backend_turn_observed = True
+                        last_progress = time.monotonic()
+                        logger.debug(
+                            "Phase-1 observed an anchored assistant response before "
+                            "its terminal text was ready"
+                        )
+
             if time.monotonic() - last_progress > PHASE_STALL_SECONDS:
                 raise GenerationStuckError("phase_1_appear", time.monotonic() - last_progress)
             await asyncio.sleep(0.5)
