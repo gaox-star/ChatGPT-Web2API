@@ -324,8 +324,8 @@ class Config:
             self.chrome.user_data_dir = v
         if v := _env("W2A_CDP_PORT"):
             self.chrome.cdp_port = int(v)
-        if v := _env("W2A_CHROME_PROXY"):
-            self.chrome.proxy_server = v.strip() or None
+        if "W2A_CHROME_PROXY" in os.environ:
+            self.chrome.proxy_server = _env("W2A_CHROME_PROXY", "").strip() or None
         if v := _env("W2A_PORT"):
             self.server.port = int(v)
         if v := _env("W2A_HOST"):
