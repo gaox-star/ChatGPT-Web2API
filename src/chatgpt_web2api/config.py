@@ -54,6 +54,10 @@ class ChromeConfig:
     user_data_dir: str = field(default_factory=_default_user_data_dir)
     cdp_port: int = 9222
     headless: bool = False
+    # Upstream proxy for browser traffic (HTTP(S) or SOCKS5 URL).
+    # Applied only when this process launches Chrome; it cannot change an
+    # already-running browser discovered through CDP.
+    proxy_server: str | None = None
     extra_args: list[str] = field(default_factory=list)
     restart_on_crash: bool = True
 
@@ -232,6 +236,9 @@ class Config:
         c = data.get("headless")
         if c is not None:
             self.chrome.headless = _as_bool(c)
+        c = data.get("proxy_server")
+        if c is not None:
+            self.chrome.proxy_server = str(c).strip() or None
         c = data.get("port")
         if c is not None:
             self.server.port = int(c)
@@ -317,6 +324,8 @@ class Config:
             self.chrome.user_data_dir = v
         if v := _env("W2A_CDP_PORT"):
             self.chrome.cdp_port = int(v)
+        if v := _env("W2A_CHROME_PROXY"):
+            self.chrome.proxy_server = v.strip() or None
         if v := _env("W2A_PORT"):
             self.server.port = int(v)
         if v := _env("W2A_HOST"):
@@ -372,6 +381,7 @@ class Config:
             "user_data_dir": self.chrome.user_data_dir,
             "cdp_port": self.chrome.cdp_port,
             "headless": self.chrome.headless,
+            "proxy_server": self.chrome.proxy_server,
             "port": self.server.port,
             "host": self.server.host,
             "api_keys": self.server.api_keys,
