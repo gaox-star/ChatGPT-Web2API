@@ -366,9 +366,25 @@ class CompletionDetector:
         # not consult the driver's cached id, which may still name the
         # conversation visited before the user started a new chat.
         appear_conv_id = getattr(turn_anchor, "conversation_id_at_capture", None) or ""
+        target_id = getattr(d, "_target_id", None)
+        anchor_mode = getattr(turn_anchor, "mode", "unknown")
+        captured_user_id = bool(getattr(turn_anchor, "captured_user_message_id", None))
         last_appear_conv_probe = time.monotonic() - 1.0
         last_appear_backend_check = time.monotonic() - 3.0
+        last_appear_url_diagnostic = time.monotonic() - 10.0
         backend_turn_observed = False
+        backend_probe_count = 0
+        last_backend_status = "not_attempted"
+        last_backend_diagnostic = {}
+        logger.info(
+            "Phase-1 started: target_id=%s assistant_baseline=%d anchor_mode=%s "
+            "captured_user_message_id=%s conversation_id_at_capture=%s",
+            target_id,
+            initial_count,
+            anchor_mode,
+            captured_user_id,
+            appear_conv_id or "(none)",
+        )
         while time.monotonic() < deadline:
             # First check for ChatGPT's rate-limit pop-up — if present, fail
             # fast with a clear error instead of waiting out the whole timeout.
@@ -415,10 +431,46 @@ class CompletionDetector:
                 last_appear_conv_probe = now
                 try:
                     appear_conv_id = await d._conversation_id_from_url()
+                    if appear_conv_id:
+                        logger.info(
+                            "Phase-1 resolved conversation id from owned tab: "
+                            "target_id=%s conversation_id=%s anchor_mode=%s "
+                            "captured_user_message_id=%s",
+                            target_id,
+                            appear_conv_id,
+                            anchor_mode,
+                            captured_user_id,
+                        )
                 except AuthExpiredError:
                     raise
                 except Exception as e:
-                    logger.debug("Phase-1 conversation-id probe failed: %s", e)
+                    logger.warning(
+                        "Phase-1 conversation-id probe failed: target_id=%s "
+                        "error=%s",
+                        target_id,
+                        e,
+                    )
+
+            # If ChatGPT has not navigated to a conversation URL, capture the
+            # actual URL from the same CDP target. This distinguishes a page/
+            # tab mismatch from a backend turn-correlation failure.
+            if (
+                not appear_conv_id
+                and now - last_appear_url_diagnostic >= 10.0
+            ):
+                last_appear_url_diagnostic = now
+                try:
+                    live_url = await d._js_strict("window.location.href", timeout=5)
+                except Exception as e:
+                    live_url = f"(URL read failed: {e})"
+                logger.warning(
+                    "Phase-1 has no conversation id yet: target_id=%s "
+                    "live_url=%s anchor_mode=%s captured_user_message_id=%s",
+                    target_id,
+                    str(live_url)[:240],
+                    anchor_mode,
+                    captured_user_id,
+                )
 
             if appear_conv_id and now - last_appear_backend_check >= 3.0:
                 last_appear_backend_check = now
@@ -429,8 +481,36 @@ class CompletionDetector:
                 except AuthExpiredError:
                     raise
                 except Exception as e:
-                    logger.debug("Phase-1 anchored text check failed: %s", e)
+                    last_backend_status = "exception"
+                    last_backend_diagnostic = {"error": str(e)[:300]}
+                    logger.warning(
+                        "Phase-1 anchored backend probe failed: target_id=%s "
+                        "conversation_id=%s anchor_mode=%s captured_user_message_id=%s "
+                        "error=%s",
+                        target_id,
+                        appear_conv_id,
+                        anchor_mode,
+                        captured_user_id,
+                        e,
+                    )
                 else:
+                    backend_probe_count += 1
+                    last_backend_status = getattr(text_result, "status", "unknown")
+                    last_backend_diagnostic = (
+                        getattr(text_result, "diagnostic", None) or {}
+                    )
+                    logger.info(
+                        "Phase-1 anchored backend probe: attempt=%d target_id=%s "
+                        "conversation_id=%s anchor_mode=%s captured_user_message_id=%s "
+                        "status=%s diagnostic=%s",
+                        backend_probe_count,
+                        target_id,
+                        appear_conv_id,
+                        anchor_mode,
+                        captured_user_id,
+                        last_backend_status,
+                        last_backend_diagnostic,
+                    )
                     result_text = getattr(text_result, "text", None)
                     if (
                         getattr(text_result, "status", None) == "matched"
@@ -464,7 +544,22 @@ class CompletionDetector:
                         )
 
             if time.monotonic() - last_progress > PHASE_STALL_SECONDS:
-                raise GenerationStuckError("phase_1_appear", time.monotonic() - last_progress)
+                elapsed = time.monotonic() - last_progress
+                logger.error(
+                    "Phase-1 stalled: target_id=%s assistant_count=%d "
+                    "anchor_mode=%s captured_user_message_id=%s "
+                    "conversation_id=%s backend_probe_count=%d "
+                    "last_backend_status=%s last_backend_diagnostic=%s",
+                    target_id,
+                    current_count,
+                    anchor_mode,
+                    captured_user_id,
+                    appear_conv_id or "(none)",
+                    backend_probe_count,
+                    last_backend_status,
+                    last_backend_diagnostic,
+                )
+                raise GenerationStuckError("phase_1_appear", elapsed)
             await asyncio.sleep(0.5)
         else:
             raise GenerationStuckError("phase_1_appear", timeout)
