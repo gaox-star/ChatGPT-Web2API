@@ -1,8 +1,8 @@
-"""Tests for the A2 IdentityListener (Step 2).
+"""Tests for IdentityListener request and response capture.
 
-Exercises capture validation (failure-mode B), scope lifecycle (E), and the
-non-blocking handler contract. Uses synthetic ``Network.requestWillBeSent``
-events — no real CDP/Chrome required.
+Exercises POST validation, scope lifecycle, SSE parsing, completed response
+body retrieval, and the non-blocking CDP handler contract. Uses synthetic
+Network events — no real CDP/Chrome required.
 """
 from __future__ import annotations
 
