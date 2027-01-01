@@ -44,6 +44,7 @@ def _make_detector():
     driver._js_strict = AsyncMock(return_value="")
     driver._fetch_end_turn_for_turn = AsyncMock(return_value=TurnEndResult(status="not_ready"))
     driver._get_live_conversation_id_best_effort = AsyncMock(return_value="")
+    driver._conversation_id_from_url = AsyncMock(return_value="")
     return CompletionDetector(driver), driver
 
 
@@ -157,7 +158,8 @@ async def test_phase1_recovers_completed_turn_from_anchored_backend():
     submitted user message plus a non-empty terminal assistant response.
     """
     detector, driver = _make_detector()
-    driver._current_conv_id = "conv-1"
+    driver._current_conv_id = "stale-previous-conversation"
+    driver._conversation_id_from_url = AsyncMock(return_value="conv-1")
     anchor = TurnAnchor(sent_text="test prompt", mode="fresh_chat")
     driver._fetch_text_for_turn = AsyncMock(
         return_value=TurnTextResult("matched", text="connection successful")
@@ -188,7 +190,7 @@ async def test_phase1_does_not_accept_ambiguous_backend_turn(monkeypatch):
     from chatgpt_web2api.cdp_driver import GenerationStuckError
 
     detector, driver = _make_detector()
-    driver._current_conv_id = "conv-1"
+    driver._conversation_id_from_url = AsyncMock(return_value="conv-1")
     anchor = TurnAnchor(sent_text="repeated prompt", mode="fresh_chat")
     driver._fetch_text_for_turn = AsyncMock(
         return_value=TurnTextResult("ambiguous", diagnostic={"reason": "ambiguous"})
