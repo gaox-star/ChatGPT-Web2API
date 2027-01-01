@@ -36,7 +36,7 @@ def test_empty_proxy_environment_disables_proxy(tmp_path, monkeypatch):
     cfg.chrome.proxy_server = "socks5://127.0.0.1:5556"
     cfg._apply_env()
 
-    assert cfg.chrome.proxy_server == "socks5://127.0.0.1:5556"
+    assert cfg.chrome.proxy_server is None
 
 
 @pytest.mark.asyncio
