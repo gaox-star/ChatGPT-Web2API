@@ -6,8 +6,9 @@ detection surface that was previously inlined in ``CDPDriver.send_and_stream``:
   - stall window constant (``PHASE_STALL_SECONDS``)
   - rate-limit pop-up phrase matchers (``_RATE_LIMIT_PHRASES``,
     ``is_rate_limited_text``)
-  - Phase-1 appear loop: wait for a new assistant node, fail fast on a
-    rate-limit pop-up, raise ``GenerationStuckError`` on a true stall
+  - Phase-1 appear loop: wait for a new assistant node, with a turn-anchored
+    backend text recovery path when the DOM selector drifts; fail fast on a
+    rate-limit pop-up and raise ``GenerationStuckError`` on a true stall
   - Phase-2 stream loop: poll the DOM for streamed text, yield deltas as
     ``StreamChunk``s, detect completion via the backend ``end_turn`` primary
     signal with the per-turn action button as a DOM fallback, raise
@@ -64,6 +65,7 @@ import asyncio
 import json
 import logging
 import time
+from urllib.parse import unquote
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
@@ -87,8 +89,9 @@ logger = logging.getLogger(__name__)
 # is_thinking reset covers the labeled phase, but there is an unlabeled gap
 # between thinking-end and answer-start that also needs this headroom.
 #
-# P1 (2026-07-08): this constant is now the FALLBACK for phase_1_appear
-# (unchanged behavior) and the default-class phase-2 budgets when no
+# P1 (2026-07-08): this constant remains the stall fallback for
+# phase_1_appear (now with anchored-backend recovery when the DOM selector
+# drifts) and the default-class phase-2 budgets when no
 # DetectorBudgets is resolved. Phase-2 detection has been refactored into a
 # model-aware two-state machine (awaiting_first_content →
 # streaming_after_first_content) with budgets from DetectorBudgets. See
@@ -289,8 +292,10 @@ class CompletionDetector:
         turn_anchor,
         budgets: DetectorBudgets | None = None,
         model: str | None = None,
+        response_capture=None,
     ) -> AsyncIterator[StreamChunk]:
-        """Run Phase-1 (appear) + Phase-2 (stream) and yield delta chunks.
+        """Run Phase-1 (DOM appear or anchored recovery) + Phase-2 (stream).
+        Yield delta chunks for the submitted turn.
 
         Yields ``StreamChunk(delta=...)`` as new streamed text arrives. Does
         NOT emit a terminal ``finish_reason`` chunk — that is the driver
@@ -301,6 +306,9 @@ class CompletionDetector:
 
         A2: ``turn_anchor`` is required. The backend ``end_turn`` completion
         signal is turn-correlated via ``_fetch_end_turn_for_turn`` (tri-state).
+        response_capture is the per-send IdentityListener scope; its
+        completed SSE response is an exact-request fallback for ephemeral
+        local-chatgpt routes that have no retrievable conversation mapping.
         The DOM
         ``has_action`` fallback gate is unchanged — ``backend_fetch_failed`` is
         set ONLY on ``fetch_failed`` (true transport failure), NOT on
@@ -355,6 +363,37 @@ class CompletionDetector:
         deadline = time.monotonic() + timeout
         last_node_count = initial_count
         last_progress = time.monotonic()
+        # The DOM role selector can drift independently of the conversation
+        # backend. Keep an anchored backend path available during Phase 1 so a
+        # completed response is not blocked by a missing assistant DOM node.
+        # Reuse only the conversation id captured with this turn. For a
+        # fresh chat, resolve the id from the live URL after navigation; do
+        # not consult the driver's cached id, which may still name the
+        # conversation visited before the user started a new chat.
+        appear_conv_id = getattr(turn_anchor, "conversation_id_at_capture", None) or ""
+        target_id = getattr(d, "_target_id", None)
+        is_local_chat_route = bool(
+            appear_conv_id and unquote(appear_conv_id).startswith("local-chatgpt:")
+        )
+        local_route_logged = False
+        anchor_mode = getattr(turn_anchor, "mode", "unknown")
+        captured_user_id = bool(getattr(turn_anchor, "captured_user_message_id", None))
+        last_appear_conv_probe = time.monotonic() - 1.0
+        last_appear_backend_check = time.monotonic() - 3.0
+        last_appear_url_diagnostic = time.monotonic() - 10.0
+        backend_turn_observed = False
+        backend_probe_count = 0
+        last_backend_status = "not_attempted"
+        last_backend_diagnostic = {}
+        logger.info(
+            "Phase-1 started: target_id=%s assistant_baseline=%d anchor_mode=%s "
+            "captured_user_message_id=%s conversation_id_at_capture=%s",
+            target_id,
+            initial_count,
+            anchor_mode,
+            captured_user_id,
+            appear_conv_id or "(none)",
+        )
         while time.monotonic() < deadline:
             # First check for ChatGPT's rate-limit pop-up — if present, fail
             # fast with a clear error instead of waiting out the whole timeout.
@@ -389,8 +428,194 @@ class CompletionDetector:
                 last_progress = time.monotonic()
             if current_count > initial_count:
                 break
+
+            # The send endpoint SSE response is correlated by the exact
+            # request whose user-message UUID and prompt hash were validated
+            # by IdentityListener. This is safe for ephemeral routes where
+            # no persistent conversation mapping can be retrieved.
+            response_text = getattr(response_capture, "response_text", None)
+            if isinstance(response_text, str) and response_text.strip():
+                self.last_dom_text = response_text
+                logger.info(
+                    "Phase-1 recovered completed response from captured "
+                    "conversation SSE: target_id=%s request_id=%s answer_chars=%d",
+                    target_id,
+                    getattr(response_capture, "request_id", None),
+                    len(response_text),
+                )
+                yield StreamChunk(delta=response_text)
+                return
+
+            # Recovery path for DOM selector drift. Resolve the active
+            # conversation from this turn's captured id or the live /c/{id} URL,
+            # then ask the backend for the terminal TEXT belonging to this
+            # exact turn anchor. select_text_for_turn only returns "matched"
+            # for a correlated user node and a non-empty assistant node with
+            # end_turn=true; ambiguous/stale/not-ready results never complete.
+            now = time.monotonic()
+            if not appear_conv_id and now - last_appear_conv_probe >= 1.0:
+                last_appear_conv_probe = now
+                try:
+                    appear_conv_id = await d._conversation_id_from_url()
+                    if appear_conv_id:
+                        # New chats start without a captured conversation id.
+                        # Detect local browser-only routes as soon as the SPA
+                        # navigates so we do not query the persistent history API.
+                        is_local_chat_route = unquote(appear_conv_id).startswith(
+                            "local-chatgpt:"
+                        )
+                        logger.info(
+                            "Phase-1 resolved conversation id from owned tab: "
+                            "target_id=%s conversation_id=%s anchor_mode=%s "
+                            "captured_user_message_id=%s",
+                            target_id,
+                            appear_conv_id,
+                            anchor_mode,
+                            captured_user_id,
+                        )
+                except AuthExpiredError:
+                    raise
+                except Exception as e:
+                    logger.warning(
+                        "Phase-1 conversation-id probe failed: target_id=%s "
+                        "error=%s",
+                        target_id,
+                        e,
+                    )
+
+            # If ChatGPT has not navigated to a conversation URL, capture the
+            # actual URL from the same CDP target. This distinguishes a page/
+            # tab mismatch from a backend turn-correlation failure.
+            if (
+                not appear_conv_id
+                and now - last_appear_url_diagnostic >= 10.0
+            ):
+                last_appear_url_diagnostic = now
+                try:
+                    live_url = await d._js_strict("window.location.href", timeout=5)
+                except Exception as e:
+                    live_url = f"(URL read failed: {e})"
+                logger.warning(
+                    "Phase-1 has no conversation id yet: target_id=%s "
+                    "live_url=%s anchor_mode=%s captured_user_message_id=%s",
+                    target_id,
+                    str(live_url)[:240],
+                    anchor_mode,
+                    captured_user_id,
+                )
+
+            if is_local_chat_route and not local_route_logged:
+                local_route_logged = True
+                logger.info(
+                    "Phase-1 detected ephemeral local-chatgpt route; "
+                    "skipping persistent conversation lookup and waiting "
+                    "for the captured send response: target_id=%s route_id=%s "
+                    "request_id=%s",
+                    target_id,
+                    unquote(appear_conv_id),
+                    getattr(response_capture, "request_id", None),
+                )
+
+            if (
+                appear_conv_id
+                and not is_local_chat_route
+                and now - last_appear_backend_check >= 3.0
+            ):
+                last_appear_backend_check = now
+                try:
+                    text_result = await d._fetch_text_for_turn(
+                        appear_conv_id, turn_anchor
+                    )
+                except AuthExpiredError:
+                    raise
+                except Exception as e:
+                    last_backend_status = "exception"
+                    last_backend_diagnostic = {"error": str(e)[:300]}
+                    logger.warning(
+                        "Phase-1 anchored backend probe failed: target_id=%s "
+                        "conversation_id=%s anchor_mode=%s captured_user_message_id=%s "
+                        "error=%s",
+                        target_id,
+                        appear_conv_id,
+                        anchor_mode,
+                        captured_user_id,
+                        e,
+                    )
+                else:
+                    backend_probe_count += 1
+                    last_backend_status = getattr(text_result, "status", "unknown")
+                    last_backend_diagnostic = (
+                        getattr(text_result, "diagnostic", None) or {}
+                    )
+                    logger.info(
+                        "Phase-1 anchored backend probe: attempt=%d target_id=%s "
+                        "conversation_id=%s anchor_mode=%s captured_user_message_id=%s "
+                        "status=%s diagnostic=%s",
+                        backend_probe_count,
+                        target_id,
+                        appear_conv_id,
+                        anchor_mode,
+                        captured_user_id,
+                        last_backend_status,
+                        last_backend_diagnostic,
+                    )
+                    result_text = getattr(text_result, "text", None)
+                    if (
+                        getattr(text_result, "status", None) == "matched"
+                        and isinstance(result_text, str)
+                        and result_text
+                    ):
+                        self.last_dom_text = result_text
+                        logger.info(
+                            "Phase-1 recovered completed response through "
+                            "anchored backend for %s (assistant DOM node not observed)",
+                            appear_conv_id,
+                        )
+                        yield StreamChunk(delta=result_text)
+                        return
+
+                    # A correlated assistant node that exists but has not yet
+                    # reached end_turn is genuine progress. Grant one stall
+                    # reset, not a reset on every poll, so a stuck turn remains
+                    # bounded by the normal stall/deadline guards.
+                    diagnostic = getattr(text_result, "diagnostic", None) or {}
+                    reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else None
+                    if (
+                        not backend_turn_observed
+                        and reason in ("text_not_end_turn", "descendants_exist_but_no_text")
+                    ):
+                        backend_turn_observed = True
+                        last_progress = time.monotonic()
+                        logger.debug(
+                            "Phase-1 observed an anchored assistant response before "
+                            "its terminal text was ready"
+                        )
+
             if time.monotonic() - last_progress > PHASE_STALL_SECONDS:
-                raise GenerationStuckError("phase_1_appear", time.monotonic() - last_progress)
+                elapsed = time.monotonic() - last_progress
+                logger.error(
+                    "Phase-1 stalled: target_id=%s assistant_count=%d "
+                    "anchor_mode=%s captured_user_message_id=%s "
+                    "conversation_id=%s backend_probe_count=%d "
+                    "last_backend_status=%s last_backend_diagnostic=%s",
+                    target_id,
+                    current_count,
+                    anchor_mode,
+                    captured_user_id,
+                    appear_conv_id or "(none)",
+                    backend_probe_count,
+                    last_backend_status,
+                    last_backend_diagnostic,
+                )
+                if response_capture is not None:
+                    logger.error(
+                        "Phase-1 stream fallback state: request_id=%s "
+                        "response_text_ready=%s response_error=%s",
+                        getattr(response_capture, "request_id", None),
+                        bool(getattr(response_capture, "response_text", None)),
+                        getattr(response_capture, "response_error", None),
+                    )
+                raise GenerationStuckError("phase_1_appear", elapsed)
             await asyncio.sleep(0.5)
         else:
             raise GenerationStuckError("phase_1_appear", timeout)

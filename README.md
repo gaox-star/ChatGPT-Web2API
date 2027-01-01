@@ -382,6 +382,7 @@ chat_with_gpt(gpt_id="g-hkJGhxxx", message="Analyze this data")
 | `--port` | 8080 | API server port |
 | `--cdp-port` | 9222 | Chrome debugging port |
 | `--headless` | false | Run Chrome headless (may trigger detection) |
+| `--proxy-server` | unset | Route Chrome traffic through an upstream HTTP(S) or SOCKS5 proxy |
 | `--log-level` | INFO | DEBUG, INFO, WARNING, ERROR |
 
 ### Config File (`config.json`)
@@ -392,6 +393,7 @@ chat_with_gpt(gpt_id="g-hkJGhxxx", message="Analyze this data")
   "host": "127.0.0.1",
   "cdp_port": 9222,
   "headless": false,
+  "proxy_server": "socks5://127.0.0.1:5556",
   "default_model": "auto",
   "default_project_id": null,
   "tab_mode": "owned",
@@ -439,6 +441,24 @@ challenges from genuinely simultaneous multi-tab use.
 
 ```bash
 W2A_PORT=8080 W2A_CDP_PORT=9222 chatgpt-web2api
+```
+
+Configure the upstream proxy for the Chromium browser (rather than wrapping the
+Chrome executable):
+
+```bash
+chatgpt-web2api --proxy-server socks5://127.0.0.1:5556
+# or set `proxy_server` in config.json, or:
+W2A_CHROME_PROXY=socks5://127.0.0.1:5556 chatgpt-web2api
+```
+
+The setting is passed to Chromium as `--proxy-server`. Supported examples include
+`socks5://host:port`, `http://host:port`, and `https://host:port`. Chromium's
+SOCKS5 implementation does not support proxy username/password authentication.
+The proxy applies when ChatGPT-Web2API launches Chrome. If it attaches to a Chrome
+instance that is already running on the configured CDP port, that browser keeps
+its existing proxy settings; stop/restart it under ChatGPT-Web2API to apply the
+configured proxy.
 ```
 
 See [`.env.example`](.env.example) for all available variables.

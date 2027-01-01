@@ -225,6 +225,10 @@ def _add_common_args(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--host", help="API server host (default: 127.0.0.1)")
     parser.add_argument("--cdp-port", type=int, help="Chrome CDP port (default: 9222)")
     parser.add_argument("--chrome-path", help="Path to Chrome binary")
+    parser.add_argument(
+        "--proxy-server",
+        help="Upstream proxy for Chrome (e.g. socks5://127.0.0.1:5556 or http://127.0.0.1:8080)",
+    )
     parser.add_argument("--user-data-dir", help="Chrome user data directory")
     parser.add_argument("--headless", action="store_true", help="Run Chrome headless")
     parser.add_argument(
@@ -255,6 +259,8 @@ def _run_start(args: argparse.Namespace) -> None:
         config.chrome.cdp_port = args.cdp_port
     if getattr(args, "chrome_path", None):
         config.chrome.chrome_path = args.chrome_path
+    if getattr(args, "proxy_server", None) is not None:
+        config.chrome.proxy_server = args.proxy_server.strip() or None
     if getattr(args, "user_data_dir", None):
         config.chrome.user_data_dir = args.user_data_dir
     if getattr(args, "headless", False):

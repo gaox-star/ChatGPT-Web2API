@@ -1820,6 +1820,7 @@ class CDPDriver:
                 turn_anchor=turn_anchor,
                 budgets=budgets,
                 model=model,
+                response_capture=capture_scope,
             ):
                 yield chunk
 
@@ -1832,11 +1833,24 @@ class CDPDriver:
                     await asyncio.sleep(0.5)
                     continue
                 if "/c/" in url:
-                    conv_id = url.split("/c/")[1].split("/")[0].split("?")[0]
+                    conv_id = urllib.parse.unquote(
+                        url.split("/c/")[1].split("/")[0].split("?")[0]
+                    )
                     break
                 await asyncio.sleep(0.5)
 
-            if conv_id:
+            if conv_id and conv_id.startswith("local-chatgpt:"):
+                # Temporary/ephemeral chats use a browser-local route id, not
+                # a persistent /backend-api/conversation/{id} resource. The
+                # exact send response was captured from its SSE stream above;
+                # do not cache this synthetic id or run backend reconciliation.
+                logger.info(
+                    "Ephemeral local-chatgpt conversation completed from SSE; "
+                    "not caching local route id %s",
+                    conv_id,
+                )
+                self._current_conv_id = None
+            if conv_id and not conv_id.startswith("local-chatgpt:"):
                 logger.info("Conversation: %s", conv_id)
                 self._current_conv_id = conv_id
                 last_dom_text = self._completion.last_dom_text
