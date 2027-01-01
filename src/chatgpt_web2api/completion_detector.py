@@ -458,6 +458,12 @@ class CompletionDetector:
                 try:
                     appear_conv_id = await d._conversation_id_from_url()
                     if appear_conv_id:
+                        # New chats start without a captured conversation id.
+                        # Detect local browser-only routes as soon as the SPA
+                        # navigates so we do not query the persistent history API.
+                        is_local_chat_route = unquote(appear_conv_id).startswith(
+                            "local-chatgpt:"
+                        )
                         logger.info(
                             "Phase-1 resolved conversation id from owned tab: "
                             "target_id=%s conversation_id=%s anchor_mode=%s "
