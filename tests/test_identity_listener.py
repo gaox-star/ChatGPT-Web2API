@@ -159,6 +159,71 @@ async def test_exact_send_response_body_is_captured_from_cdp():
 
 
 @pytest.mark.asyncio
+async def test_exact_send_response_body_is_recovered_after_loading_failed_abort():
+    """A post-response client abort must not discard an already available SSE body."""
+    driver = _make_driver()
+    body = _sample_sse_body()
+
+    async def fake_cdp(method, params=None, timeout=15):
+        if method == "Network.getResponseBody":
+            return {"result": {"body": body, "base64Encoded": False}}
+        return {"result": {}}
+
+    driver._cdp = AsyncMock(side_effect=fake_cdp)
+    listener = IdentityListener(driver)
+    await listener.attach()
+    text = "Reply with exactly: ChatGPT-Web2API connection successful."
+    scope = listener.arm_capture_scope(
+        expected_text_hash=hash_sent_text(text),
+        conversation_id=None,
+        target_id="owned-tab",
+    )
+    try:
+        event = _make_send_event(
+            text=text, conversation_id=None, request_id="w2a-aborted-request"
+        )
+        listener._on_request_will_be_sent(event)
+        captured_uuid = await listener.wait_for_captured_uuid(timeout=1.0)
+        assert captured_uuid == "11111111-1111-4111-8111-111111111111"
+
+        listener._on_response_received({
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "w2a-aborted-request",
+                "response": {
+                    "status": 200,
+                    "mimeType": "text/event-stream",
+                    "url": "https://chatgpt.com/backend-api/f/conversation",
+                },
+            },
+        })
+        listener._on_loading_failed({
+            "method": "Network.loadingFailed",
+            "params": {
+                "requestId": "w2a-aborted-request",
+                "errorText": "net::ERR_ABORTED",
+                "canceled": True,
+            },
+        })
+
+        for _ in range(20):
+            if scope.response_text is not None or scope.response_error is not None:
+                break
+            await asyncio.sleep(0.01)
+
+        assert scope.request_id == "w2a-aborted-request"
+        assert scope.response_text == "ChatGPT-Web2API connection successful."
+        assert scope.response_error is None
+        body_calls = [
+            call for call in driver._cdp.await_args_list
+            if call.args[0] == "Network.getResponseBody"
+        ]
+        assert len(body_calls) == 1
+    finally:
+        scope.close()
+
+
+@pytest.mark.asyncio
 async def test_attach_registers_handler_and_enables_network():
     driver = _make_driver()
     listener = IdentityListener(driver)
