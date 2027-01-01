@@ -224,6 +224,66 @@ async def test_exact_send_response_body_is_recovered_after_loading_failed_abort(
 
 
 @pytest.mark.asyncio
+async def test_loading_failed_before_prompt_validation_is_recovered_after_validation():
+    """A fast abort event must be remembered until the POST identity is validated."""
+    driver = _make_driver()
+    body = _sample_sse_body()
+
+    async def fake_cdp(method, params=None, timeout=15):
+        if method == "Network.getResponseBody":
+            return {"result": {"body": body, "base64Encoded": False}}
+        return {"result": {}}
+
+    driver._cdp = AsyncMock(side_effect=fake_cdp)
+    listener = IdentityListener(driver)
+    await listener.attach()
+    text = "Reply with exactly: ChatGPT-Web2API connection successful."
+    scope = listener.arm_capture_scope(
+        expected_text_hash=hash_sent_text(text),
+        conversation_id=None,
+        target_id="owned-tab",
+    )
+    try:
+        request_id = "w2a-fast-abort"
+        listener._on_request_will_be_sent(_make_send_event(
+            text=text, conversation_id=None, request_id=request_id
+        ))
+        listener._on_response_received({
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": request_id,
+                "response": {
+                    "status": 200,
+                    "mimeType": "text/event-stream",
+                    "url": "https://chatgpt.com/backend-api/f/conversation",
+                },
+            },
+        })
+        listener._on_loading_failed({
+            "method": "Network.loadingFailed",
+            "params": {
+                "requestId": request_id,
+                "errorText": "net::ERR_ABORTED",
+                "canceled": True,
+            },
+        })
+
+        captured_uuid = await listener.wait_for_captured_uuid(timeout=1.0)
+        assert captured_uuid == "11111111-1111-4111-8111-111111111111"
+        for _ in range(20):
+            if scope.response_text is not None or scope.response_error is not None:
+                break
+            await asyncio.sleep(0.01)
+
+        assert request_id in scope.failed_request_ids
+        assert scope.request_id == request_id
+        assert scope.response_text == "ChatGPT-Web2API connection successful."
+        assert scope.response_error is None
+    finally:
+        scope.close()
+
+
+@pytest.mark.asyncio
 async def test_attach_registers_handler_and_enables_network():
     driver = _make_driver()
     listener = IdentityListener(driver)
