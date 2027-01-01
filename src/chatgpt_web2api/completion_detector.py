@@ -358,7 +358,11 @@ class CompletionDetector:
         # The DOM role selector can drift independently of the conversation
         # backend. Keep an anchored backend path available during Phase 1 so a
         # completed response is not blocked by a missing assistant DOM node.
-        appear_conv_id = d._current_conv_id or ""
+        # Reuse only the conversation id captured with this turn. For a
+        # fresh chat, resolve the id from the live URL after navigation; do
+        # not consult the driver's cached id, which may still name the
+        # conversation visited before the user started a new chat.
+        appear_conv_id = getattr(turn_anchor, "conversation_id_at_capture", None) or ""
         last_appear_conv_probe = time.monotonic() - 1.0
         last_appear_backend_check = time.monotonic() - 3.0
         backend_turn_observed = False
@@ -407,7 +411,7 @@ class CompletionDetector:
             if not appear_conv_id and now - last_appear_conv_probe >= 1.0:
                 last_appear_conv_probe = now
                 try:
-                    appear_conv_id = await d._get_live_conversation_id_best_effort()
+                    appear_conv_id = await d._conversation_id_from_url()
                 except AuthExpiredError:
                     raise
                 except Exception as e:
