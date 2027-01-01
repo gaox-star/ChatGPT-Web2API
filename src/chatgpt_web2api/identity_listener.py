@@ -20,12 +20,12 @@ driver arms a capture scope before ``click_send`` and consumes the captured
 UUID after the send fires (the UUID only exists in the POST that
 ``click_send`` generates).
 
-Handler contract: the ``Network.requestWillBeSent`` handler registered here
-is called synchronously from ``CDPTransport._reader_loop`` (the sole
-``ws.recv()`` consumer). It MUST be fast: it does only a URL/method prefilter
-synchronously and schedules the heavy POST-body parse via
-``loop.create_task`` so the reader loop is never blocked on JSON parsing or
-hashing of large request bodies.
+Handler contract: handlers registered here are called synchronously from
+``CDPTransport._reader_loop`` (the sole ``ws.recv()`` consumer). They
+MUST be fast: they apply event/request-ID filters, append bounded response
+chunks, or schedule CDP commands and POST-body parsing with
+``loop.create_task``. The reader loop must never block on network commands,
+JSON parsing, or response decoding.
 """
 from __future__ import annotations
 
@@ -108,6 +108,7 @@ class CaptureScope:
         self.response_stream_requested: set[str] = set()
         self.response_stream_started: set[str] = set()
         self.response_stream_buffers: dict[str, bytearray] = {}
+        self.response_stream_chunk_counts: dict[str, int] = {}
         self.response_stream_errors: dict[str, str] = {}
         self.request_id: str | None = None
         self.response_text: str | None = None
@@ -223,10 +224,11 @@ class IdentityListener:
     and arms a per-send capture scope before each ``click_send``.
 
     The listener registers handlers for ``Network.requestWillBeSent``,
-    ``Network.responseReceived``, ``Network.loadingFinished``, and
-    ``Network.loadingFailed`` on the driver's ``_cdp_event_handlers``
-    table. Handlers remain non-blocking; request parsing and response-body
-    retrieval are scheduled with ``create_task`` outside the CDP reader.
+    ``Network.responseReceived``, ``Network.dataReceived``,
+    ``Network.loadingFinished``, and ``Network.loadingFailed`` on the
+    driver's ``_cdp_event_handlers`` table. Handlers remain non-blocking;
+    request parsing and stream-enabling commands are scheduled outside the
+    CDP reader, while bounded byte chunks are appended synchronously.
     """
 
     def __init__(self, driver) -> None:
@@ -635,6 +637,9 @@ class IdentityListener:
             )
             return
         buffer.extend(chunk)
+        scope.response_stream_chunk_counts[request_id] = (
+            scope.response_stream_chunk_counts.get(request_id, 0) + 1
+        )
 
     def _try_finalize_response_stream(
         self, scope: CaptureScope, request_id: str
@@ -701,13 +706,17 @@ class IdentityListener:
         if scope.request_id == request_id:
             logger.warning(
                 "identity_stream_capture_transport_ended: request_id=%s "
-                "error=%s status=%s mime_type=%s canceled=%s blocked_reason=%s",
+                "error=%s status=%s mime_type=%s canceled=%s blocked_reason=%s "
+                "stream_started=%s captured_bytes=%d captured_chunks=%d",
                 request_id,
                 error,
                 metadata.get("status"),
                 metadata.get("mime_type"),
                 params.get("canceled"),
                 params.get("blockedReason"),
+                request_id in scope.response_stream_started,
+                len(scope.response_stream_buffers.get(request_id, b"")),
+                scope.response_stream_chunk_counts.get(request_id, 0),
             )
             if self._try_finalize_response_stream(scope, request_id):
                 return
