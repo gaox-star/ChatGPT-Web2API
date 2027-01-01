@@ -94,6 +94,10 @@ class CaptureScope:
         self.candidate_request_ids: set[str] = set()
         self.response_metadata: dict[str, dict] = {}
         self.finished_request_ids: set[str] = set()
+        # A client-side AbortController can terminate a consumed SSE fetch
+        # with net::ERR_ABORTED after the response has arrived. Keep this
+        # state so body retrieval can be attempted after prompt validation.
+        self.failed_request_ids: set[str] = set()
         self.body_fetch_started: set[str] = set()
         self.request_id: str | None = None
         self.response_text: str | None = None
@@ -469,7 +473,12 @@ class IdentityListener:
                 candidate_count=1,
                 request_id=request_id,
             ))
-            if request_id and request_id in scope.finished_request_ids:
+            if request_id and (
+                request_id in scope.finished_request_ids
+                or request_id in scope.failed_request_ids
+            ):
+                # loadingFailed may be emitted before POST validation finishes.
+                # Retry body retrieval once the exact prompt/UUID is validated.
                 self._schedule_response_body_capture(scope, request_id)
             logger.info(
                 "identity_capture_success: uuid=%s seq=%d",
@@ -508,17 +517,37 @@ class IdentityListener:
             self._schedule_response_body_capture(scope, request_id)
 
     def _on_loading_failed(self, msg: dict) -> None:
-        """Record a failed send response without blocking the CDP reader loop."""
+        """Record a failed request and opportunistically recover a completed body.
+
+        Some clients abort their fetch after consuming the stream. In that
+        case Chromium can emit loadingFailed(net::ERR_ABORTED) even though a
+        usable HTTP response body may remain available through CDP. Only try
+        recovery for the request whose prompt hash and message UUID were
+        validated; extract_assistant_text_from_sse still requires [DONE].
+        """
         scope = self._active_scope
         if scope is None or scope._closed:
             return
         params = msg.get("params") or {}
         request_id = params.get("requestId")
-        if request_id and request_id in scope.candidate_request_ids:
-            error = params.get("errorText") or "network loading failed"
-            scope.response_error = str(error)[:300]
-            logger.warning("identity_stream_capture_failed: request_id=%s error=%s",
-                           request_id, scope.response_error)
+        if not request_id or request_id not in scope.candidate_request_ids:
+            return
+
+        scope.failed_request_ids.add(request_id)
+        error = str(params.get("errorText") or "network loading failed")[:300]
+        metadata = scope.response_metadata.get(request_id) or {}
+        if scope.request_id == request_id:
+            logger.warning(
+                "identity_stream_capture_transport_ended: request_id=%s "
+                "error=%s status=%s mime_type=%s canceled=%s blocked_reason=%s",
+                request_id,
+                error,
+                metadata.get("status"),
+                metadata.get("mime_type"),
+                params.get("canceled"),
+                params.get("blockedReason"),
+            )
+            self._schedule_response_body_capture(scope, request_id)
 
     def _schedule_response_body_capture(
         self, scope: CaptureScope, request_id: str
