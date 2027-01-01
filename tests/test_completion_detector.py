@@ -23,6 +23,7 @@ file guards the wiring:
 """
 
 import inspect
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -31,7 +32,7 @@ from chatgpt_web2api.completion_detector import (
     PHASE_STALL_SECONDS,
     CompletionDetector,
 )
-from chatgpt_web2api.turn_anchor import TurnAnchor, TurnEndResult
+from chatgpt_web2api.turn_anchor import TurnAnchor, TurnEndResult, TurnTextResult
 
 
 def _make_detector():
@@ -43,6 +44,7 @@ def _make_detector():
     driver._js_strict = AsyncMock(return_value="")
     driver._fetch_end_turn_for_turn = AsyncMock(return_value=TurnEndResult(status="not_ready"))
     driver._get_live_conversation_id_best_effort = AsyncMock(return_value="")
+    driver._conversation_id_from_url = AsyncMock(return_value="")
     return CompletionDetector(driver), driver
 
 
@@ -145,7 +147,86 @@ def test_per_call_results_reset_on_each_call():
     assert detector.last_dom_text != "stale"
 
 
-# ── 4. Back-compat re-exports from cdp_driver ─────────────────────────
+# ── 4. Phase-1 recovery when the assistant DOM selector drifts ────────
+
+
+@pytest.mark.asyncio
+async def test_phase1_recovers_completed_turn_from_anchored_backend():
+    """A missing assistant-role DOM node must not hide a completed backend turn.
+
+    The backend selector is turn-anchored and returns matched only for the
+    submitted user message plus a non-empty terminal assistant response.
+    """
+    detector, driver = _make_detector()
+    driver._current_conv_id = "stale-previous-conversation"
+    driver._conversation_id_from_url = AsyncMock(return_value="conv-1")
+    anchor = TurnAnchor(sent_text="test prompt", mode="fresh_chat")
+    driver._fetch_text_for_turn = AsyncMock(
+        return_value=TurnTextResult("matched", text="connection successful")
+    )
+
+    async def fake_js(expr):
+        if "document.body" in expr:
+            return json.dumps({"text": ""})  # no rate-limit popup
+        return "0"  # assistant selector finds no message node
+
+    driver._js_strict = fake_js
+    chunks = []
+    async for chunk in detector.stream_until_complete(
+        initial_count=0,
+        timeout=30,
+        turn_anchor=anchor,
+    ):
+        chunks.append(chunk.delta)
+
+    assert chunks == ["connection successful"]
+    assert detector.last_dom_text == "connection successful"
+    driver._fetch_text_for_turn.assert_awaited_once_with("conv-1", anchor)
+
+
+@pytest.mark.asyncio
+async def test_phase1_does_not_accept_ambiguous_backend_turn(monkeypatch):
+    """An ambiguous backend match must not bypass the assistant-node gate."""
+    from chatgpt_web2api.cdp_driver import GenerationStuckError
+
+    detector, driver = _make_detector()
+    driver._conversation_id_from_url = AsyncMock(return_value="conv-1")
+    anchor = TurnAnchor(sent_text="repeated prompt", mode="fresh_chat")
+    driver._fetch_text_for_turn = AsyncMock(
+        return_value=TurnTextResult("ambiguous", diagnostic={"reason": "ambiguous"})
+    )
+
+    now = [0.0]
+    monkeypatch.setattr(
+        "chatgpt_web2api.completion_detector.time.monotonic", lambda: now[0]
+    )
+
+    async def fast_sleep(seconds):
+        now[0] += seconds
+
+    monkeypatch.setattr(
+        "chatgpt_web2api.completion_detector.asyncio.sleep", fast_sleep
+    )
+
+    async def fake_js(expr):
+        if "document.body" in expr:
+            return json.dumps({"text": ""})
+        return "0"
+
+    driver._js_strict = fake_js
+    with pytest.raises(GenerationStuckError) as exc:
+        async for _ in detector.stream_until_complete(
+            initial_count=0,
+            timeout=10000,
+            turn_anchor=anchor,
+        ):
+            pass
+
+    assert exc.value.phase == "phase_1_appear"
+    assert driver._fetch_text_for_turn.await_count > 0
+
+
+# ── 5. Back-compat re-exports from cdp_driver ─────────────────────────
 
 
 def test_is_rate_limited_text_reexported_identity():
@@ -167,7 +248,7 @@ def test_phase_stall_seconds_reexported_equal():
     assert drv_val == PHASE_STALL_SECONDS == 90
 
 
-# ── 5. Detector routes through self._driver (the seam) ───────────────
+# ── 6. Detector routes through self._driver (the seam) ───────────────
 
 
 @pytest.mark.asyncio
@@ -208,7 +289,7 @@ async def test_detector_routes_js_through_driver():
     )
 
 
-# ── 6. No cdp_driver import at completion_detector module load ────────
+# ── 7. No cdp_driver import at completion_detector module load ────────
 
 
 def test_no_cdp_driver_import_at_module_load():
