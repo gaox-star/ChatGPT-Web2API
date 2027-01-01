@@ -684,13 +684,14 @@ class IdentityListener:
                 self._schedule_response_body_capture(scope, request_id)
 
     def _on_loading_failed(self, msg: dict) -> None:
-        """Record a failed request and opportunistically recover a completed body.
+        """Record a failed request and opportunistically finalize captured SSE.
 
         Some clients abort their fetch after consuming the stream. In that
-        case Chromium can emit loadingFailed(net::ERR_ABORTED) even though a
-        usable HTTP response body may remain available through CDP. Only try
-        recovery for the request whose prompt hash and message UUID were
-        validated; extract_assistant_text_from_sse still requires [DONE].
+        case Chromium can emit loadingFailed(net::ERR_ABORTED) after an HTTP
+        200 response. Prefer bytes already collected through
+        Network.streamResourceContent; use getResponseBody only as a fallback.
+        The prompt hash and message UUID must be validated, and the parser still
+        requires the terminal [DONE] record.
         """
         scope = self._active_scope
         if scope is None or scope._closed:
