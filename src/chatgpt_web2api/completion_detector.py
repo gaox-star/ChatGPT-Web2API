@@ -6,8 +6,9 @@ detection surface that was previously inlined in ``CDPDriver.send_and_stream``:
   - stall window constant (``PHASE_STALL_SECONDS``)
   - rate-limit pop-up phrase matchers (``_RATE_LIMIT_PHRASES``,
     ``is_rate_limited_text``)
-  - Phase-1 appear loop: wait for a new assistant node, fail fast on a
-    rate-limit pop-up, raise ``GenerationStuckError`` on a true stall
+  - Phase-1 appear loop: wait for a new assistant node, with a turn-anchored
+    backend text recovery path when the DOM selector drifts; fail fast on a
+    rate-limit pop-up and raise ``GenerationStuckError`` on a true stall
   - Phase-2 stream loop: poll the DOM for streamed text, yield deltas as
     ``StreamChunk``s, detect completion via the backend ``end_turn`` primary
     signal with the per-turn action button as a DOM fallback, raise
@@ -87,8 +88,9 @@ logger = logging.getLogger(__name__)
 # is_thinking reset covers the labeled phase, but there is an unlabeled gap
 # between thinking-end and answer-start that also needs this headroom.
 #
-# P1 (2026-07-08): this constant is now the FALLBACK for phase_1_appear
-# (unchanged behavior) and the default-class phase-2 budgets when no
+# P1 (2026-07-08): this constant remains the stall fallback for
+# phase_1_appear (now with anchored-backend recovery when the DOM selector
+# drifts) and the default-class phase-2 budgets when no
 # DetectorBudgets is resolved. Phase-2 detection has been refactored into a
 # model-aware two-state machine (awaiting_first_content →
 # streaming_after_first_content) with budgets from DetectorBudgets. See
@@ -290,7 +292,8 @@ class CompletionDetector:
         budgets: DetectorBudgets | None = None,
         model: str | None = None,
     ) -> AsyncIterator[StreamChunk]:
-        """Run Phase-1 (appear) + Phase-2 (stream) and yield delta chunks.
+        """Run Phase-1 (DOM appear or anchored recovery) + Phase-2 (stream).
+        Yield delta chunks for the submitted turn.
 
         Yields ``StreamChunk(delta=...)`` as new streamed text arrives. Does
         NOT emit a terminal ``finish_reason`` chunk — that is the driver
@@ -355,6 +358,17 @@ class CompletionDetector:
         deadline = time.monotonic() + timeout
         last_node_count = initial_count
         last_progress = time.monotonic()
+        # The DOM role selector can drift independently of the conversation
+        # backend. Keep an anchored backend path available during Phase 1 so a
+        # completed response is not blocked by a missing assistant DOM node.
+        # Reuse only the conversation id captured with this turn. For a
+        # fresh chat, resolve the id from the live URL after navigation; do
+        # not consult the driver's cached id, which may still name the
+        # conversation visited before the user started a new chat.
+        appear_conv_id = getattr(turn_anchor, "conversation_id_at_capture", None) or ""
+        last_appear_conv_probe = time.monotonic() - 1.0
+        last_appear_backend_check = time.monotonic() - 3.0
+        backend_turn_observed = False
         while time.monotonic() < deadline:
             # First check for ChatGPT's rate-limit pop-up — if present, fail
             # fast with a clear error instead of waiting out the whole timeout.
@@ -389,6 +403,66 @@ class CompletionDetector:
                 last_progress = time.monotonic()
             if current_count > initial_count:
                 break
+
+            # Recovery path for DOM selector drift. Resolve the active
+            # conversation from this turn's captured id or the live /c/{id} URL,
+            # then ask the backend for the terminal TEXT belonging to this
+            # exact turn anchor. select_text_for_turn only returns "matched"
+            # for a correlated user node and a non-empty assistant node with
+            # end_turn=true; ambiguous/stale/not-ready results never complete.
+            now = time.monotonic()
+            if not appear_conv_id and now - last_appear_conv_probe >= 1.0:
+                last_appear_conv_probe = now
+                try:
+                    appear_conv_id = await d._conversation_id_from_url()
+                except AuthExpiredError:
+                    raise
+                except Exception as e:
+                    logger.debug("Phase-1 conversation-id probe failed: %s", e)
+
+            if appear_conv_id and now - last_appear_backend_check >= 3.0:
+                last_appear_backend_check = now
+                try:
+                    text_result = await d._fetch_text_for_turn(
+                        appear_conv_id, turn_anchor
+                    )
+                except AuthExpiredError:
+                    raise
+                except Exception as e:
+                    logger.debug("Phase-1 anchored text check failed: %s", e)
+                else:
+                    result_text = getattr(text_result, "text", None)
+                    if (
+                        getattr(text_result, "status", None) == "matched"
+                        and isinstance(result_text, str)
+                        and result_text
+                    ):
+                        self.last_dom_text = result_text
+                        logger.info(
+                            "Phase-1 recovered completed response through "
+                            "anchored backend for %s (assistant DOM node not observed)",
+                            appear_conv_id,
+                        )
+                        yield StreamChunk(delta=result_text)
+                        return
+
+                    # A correlated assistant node that exists but has not yet
+                    # reached end_turn is genuine progress. Grant one stall
+                    # reset, not a reset on every poll, so a stuck turn remains
+                    # bounded by the normal stall/deadline guards.
+                    diagnostic = getattr(text_result, "diagnostic", None) or {}
+                    reason = diagnostic.get("reason") if isinstance(diagnostic, dict) else None
+                    if (
+                        not backend_turn_observed
+                        and reason in ("text_not_end_turn", "descendants_exist_but_no_text")
+                    ):
+                        backend_turn_observed = True
+                        last_progress = time.monotonic()
+                        logger.debug(
+                            "Phase-1 observed an anchored assistant response before "
+                            "its terminal text was ready"
+                        )
+
             if time.monotonic() - last_progress > PHASE_STALL_SECONDS:
                 raise GenerationStuckError("phase_1_appear", time.monotonic() - last_progress)
             await asyncio.sleep(0.5)
