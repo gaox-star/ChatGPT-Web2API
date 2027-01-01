@@ -184,7 +184,7 @@ def extract_assistant_text_from_sse(body: str) -> str | None:
             message = value.get("message") or {}
             author = message.get("author") or {}
             if author.get("role") == "assistant":
-                recipient = message.get("recipient", "all")
+                recipient = message.get("recipient") or "all"
                 content = message.get("content") or {}
                 if recipient == "all" and content.get("content_type") == "text":
                     parts = content.get("parts") or []
