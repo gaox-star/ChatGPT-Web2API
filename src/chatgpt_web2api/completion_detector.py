@@ -405,7 +405,7 @@ class CompletionDetector:
                 break
 
             # Recovery path for DOM selector drift. Resolve the active
-            # conversation from the driver's current id or live /c/{id} URL,
+            # conversation from this turn's captured id or the live /c/{id} URL,
             # then ask the backend for the terminal TEXT belonging to this
             # exact turn anchor. select_text_for_turn only returns "matched"
             # for a correlated user node and a non-empty assistant node with
