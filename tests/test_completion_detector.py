@@ -1,13 +1,9 @@
-"""Wiring tests for CompletionDetector (Phase 5 PR4 extraction).
+"""CompletionDetector wiring and Phase-1 recovery regression tests.
 
-These verify the extraction moved the Phase-1 (assistant-node appear) and
-Phase-2 (DOM stream + completion-detection) loop bodies onto
-CompletionDetector.stream_until_complete, and that the detector reaches the
-driver's transport / backend / conversation-id through the correct seam. They
-are NOT behavioral tests — completion behavior is already covered by
-test_end_turn_primary / test_reliability / test_rate_limit and the broad suite,
-which stub the driver and confirm the driver-facing surface is preserved. This
-file guards the wiring:
+These tests verify the Phase-5 extraction wiring and exercise the Phase-1
+anchored-backend fallback when the assistant DOM selector does not expose a
+new node. Other completion behavior remains covered by
+test_end_turn_primary / test_reliability / test_rate_limit and the broad suite.
 
   - CompletionDetector exists and exposes stream_until_complete (delta-only
     async sub-generator).
@@ -32,7 +28,11 @@ from chatgpt_web2api.completion_detector import (
     PHASE_STALL_SECONDS,
     CompletionDetector,
 )
-from chatgpt_web2api.turn_anchor import TurnAnchor, TurnEndResult, TurnTextResult
+from chatgpt_web2api.turn_anchor import (
+    TurnAnchor,
+    TurnEndResult,
+    TurnTextResult,
+)
 
 
 def _make_detector():
@@ -193,7 +193,9 @@ async def test_phase1_does_not_accept_ambiguous_backend_turn(monkeypatch):
     driver._conversation_id_from_url = AsyncMock(return_value="conv-1")
     anchor = TurnAnchor(sent_text="repeated prompt", mode="fresh_chat")
     driver._fetch_text_for_turn = AsyncMock(
-        return_value=TurnTextResult("ambiguous", diagnostic={"reason": "ambiguous"})
+        return_value=TurnTextResult(
+            "ambiguous", diagnostic={"reason": "ambiguous"}
+        )
     )
 
     now = [0.0]
