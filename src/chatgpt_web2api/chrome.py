@@ -107,7 +107,7 @@ class ChromeProcess:
         # Attacher: another process's Chrome is already up.
         if await self._cdp_alive():
             logger.info("Found existing Chrome on CDP port %d", self._cfg.cdp_port)
-            if self._cfg.proxy_server:
+            if getattr(self._cfg, "proxy_server", None):
                 logger.warning(
                     "A Chrome proxy is configured, but the existing CDP browser "
                     "cannot be reconfigured; restart it under ChatGPT-Web2API "
@@ -125,7 +125,7 @@ class ChromeProcess:
         ):
             if await self._cdp_alive():
                 # Lost the election — another process launched while we waited.
-                if self._cfg.proxy_server:
+                if getattr(self._cfg, "proxy_server", None):
                     logger.warning(
                         "A Chrome proxy is configured, but the existing CDP browser "
                         "cannot be reconfigured; restart it under ChatGPT-Web2API "
