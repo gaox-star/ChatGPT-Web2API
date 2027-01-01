@@ -208,10 +208,11 @@ class IdentityListener:
     Owned by ``CDPDriver`` (Layer 2). The driver attaches it on connect/reconnect
     and arms a per-send capture scope before each ``click_send``.
 
-    The listener registers ONE event handler (``Network.requestWillBeSent``)
-    on the driver's ``_cdp_event_handlers`` table (the generic dispatch
-    mechanism added in Step 1). The handler is non-blocking: it does a fast
-    URL/method prefilter and schedules the heavy parse via ``create_task``.
+    The listener registers handlers for ``Network.requestWillBeSent``,
+    ``Network.responseReceived``, ``Network.loadingFinished``, and
+    ``Network.loadingFailed`` on the driver's ``_cdp_event_handlers``
+    table. Handlers remain non-blocking; request parsing and response-body
+    retrieval are scheduled with ``create_task`` outside the CDP reader.
     """
 
     def __init__(self, driver) -> None:
