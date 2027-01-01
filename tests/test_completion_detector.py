@@ -228,6 +228,56 @@ async def test_phase1_does_not_accept_ambiguous_backend_turn(monkeypatch):
     assert driver._fetch_text_for_turn.await_count > 0
 
 
+@pytest.mark.asyncio
+async def test_phase1_uses_captured_sse_for_fresh_local_chat():
+    """Fresh local-chatgpt routes complete from the exact captured POST SSE.
+
+    The route id is resolved after navigation, not present in the pre-send
+    anchor. The persistent /backend-api/conversation endpoint must not be
+    queried for this local-only identifier.
+    """
+    from types import SimpleNamespace
+
+    detector, driver = _make_detector()
+    anchor = TurnAnchor(sent_text="test prompt", mode="fresh_chat")
+    answer = "ChatGPT-Web2API connection successful."
+    capture = SimpleNamespace(
+        request_id="request-1",
+        response_text=None,
+        response_error=None,
+    )
+
+    async def fake_js(expr):
+        if "document.body" in expr:
+            return json.dumps({"text": ""})
+        return "0"
+
+    async def resolve_local_route():
+        # Model the response-body task completing after the SPA navigates.
+        capture.response_text = answer
+        return "local-chatgpt%3Ab650eca7-3d99-4dc2-af3a-cbd2a2f85d56"
+
+    driver._js_strict = fake_js
+    driver._conversation_id_from_url = AsyncMock(side_effect=resolve_local_route)
+    driver._fetch_text_for_turn = AsyncMock(
+        return_value=TurnTextResult("fetch_failed", diagnostic={"error": "HTTP 400"})
+    )
+
+    chunks = []
+    async for chunk in detector.stream_until_complete(
+        initial_count=0,
+        timeout=10,
+        turn_anchor=anchor,
+        response_capture=capture,
+    ):
+        chunks.append(chunk.delta)
+
+    assert chunks == [answer]
+    driver._conversation_id_from_url.assert_awaited_once()
+    driver._fetch_text_for_turn.assert_not_awaited()
+    assert detector.last_dom_text == answer
+
+
 # ── 5. Back-compat re-exports from cdp_driver ─────────────────────────
 
 
