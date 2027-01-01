@@ -1,8 +1,8 @@
 """Tests for IdentityListener request and response capture.
 
-Exercises POST validation, scope lifecycle, SSE parsing, completed response
-body retrieval, and the non-blocking CDP handler contract. Uses synthetic
-Network events — no real CDP/Chrome required.
+Exercises POST validation, scope lifecycle, SSE parsing, in-flight response
+stream capture, abort recovery, and the non-blocking CDP handler contract.
+Uses synthetic Network events — no real CDP/Chrome required.
 """
 from __future__ import annotations
 
@@ -102,7 +102,7 @@ def test_extract_assistant_text_rejects_truncated_sse_response():
 
 
 @pytest.mark.asyncio
-async def test_exact_send_response_body_is_captured_from_cdp():
+async def test_exact_send_response_is_captured_from_cdp_stream():
     driver = _make_driver()
     body = _sample_sse_body()
 
@@ -148,8 +148,8 @@ async def test_exact_send_response_body_is_captured_from_cdp():
         })
         captured_uuid = await listener.wait_for_captured_uuid(timeout=1.0)
         assert captured_uuid == "11111111-1111-4111-8111-111111111111"
-        # _process_send_post is scheduled by the request event. Give it and
-        # the subsequently scheduled getResponseBody task one event-loop turn.
+        # _process_send_post and the asynchronously scheduled
+        # Network.streamResourceContent command both run outside the reader.
         for _ in range(20):
             if scope.response_text is not None or scope.response_error is not None:
                 break
@@ -166,7 +166,7 @@ async def test_exact_send_response_body_is_captured_from_cdp():
 
 
 @pytest.mark.asyncio
-async def test_exact_send_response_body_is_recovered_after_loading_failed_abort():
+async def test_exact_send_response_is_recovered_after_loading_failed_abort():
     """A post-response client abort must not discard an already available SSE body."""
     driver = _make_driver()
     body = _sample_sse_body()
